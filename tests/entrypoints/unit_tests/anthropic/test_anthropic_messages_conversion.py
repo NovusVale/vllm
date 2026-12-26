@@ -1757,6 +1757,29 @@ class TestZeroTokenPrewarm:
         handler.create_messages.assert_awaited_once()
 
 
+class TestThreadRequests:
+    def test_thread_request_returns_recoverable_error(self):
+        app, handler = TestCacheSalt._make_api_app()
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "thread": {"type": "create"},
+                },
+            )
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "invalid_request_error"
+        assert body["error"]["details"] == {"error_code": "thread_unsupported_request"}
+        handler.create_messages.assert_not_awaited()
+
+
 # ======================================================================
 # cache_salt pass-through (Issue #46688)
 # ======================================================================

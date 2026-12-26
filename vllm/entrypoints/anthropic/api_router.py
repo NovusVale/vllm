@@ -45,7 +45,8 @@ def translate_error_response(response: ErrorResponse) -> JSONResponse:
         )
     )
     return JSONResponse(
-        status_code=response.error.code, content=anthropic_error.model_dump()
+        status_code=response.error.code,
+        content=anthropic_error.model_dump(exclude_none=True),
     )
 
 
@@ -62,6 +63,22 @@ def translate_error_response(response: ErrorResponse) -> JSONResponse:
 @with_cancellation
 @load_aware_call
 async def create_messages(request: AnthropicMessagesRequest, raw_request: Request):
+    if request.thread is not None:
+        return JSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content=AnthropicErrorResponse(
+                error=AnthropicError(
+                    type="invalid_request_error",
+                    message=(
+                        "The Messages API does not support threaded requests. "
+                        "Resend the request with the full message history and "
+                        "without the thread field."
+                    ),
+                    details={"error_code": "thread_unsupported_request"},
+                )
+            ).model_dump(exclude_none=True),
+        )
+
     handler = messages(raw_request)
     if handler is None:
         base_server = raw_request.app.state.serving_tokenization

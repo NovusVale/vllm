@@ -227,3 +227,121 @@ def test_metadata_tensors_keep_their_addresses_across_builds():
         ptrs.add((lens.data_ptr(), table.data_ptr(), tuple(table.shape)))
 
     assert len(ptrs) == 1, f"metadata moved between builds: {ptrs}"
+
+
+class _RecordingWrapper:
+    def __init__(self, fill_value: float | None = None):
+        self.kw: dict | None = None
+        self.fill_value = fill_value
+
+    def run(self, **kw):
+        self.kw = kw
+        if self.fill_value is not None:
+            kw["out"].fill_(self.fill_value)
+
+
+def _make_scaled_layer(
+    kv_cache_dtype: str, q_scale: float, k_scale: float, v_scale: float
+) -> torch.nn.Module:
+    from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.layers.quantization.kv_cache import (
+        BaseKVCacheMethod,
+        KVCacheScaleParameter,
+    )
+
+    layer = torch.nn.Module()
+    layer.kv_cache_dtype = kv_cache_dtype
+    set_default_quant_scales(layer, register_buffer=True)
+    method = BaseKVCacheMethod(Fp8Config())
+    method.create_weights(layer)
+    KVCacheScaleParameter.weight_loader(layer.q_scale, torch.tensor(q_scale))
+    KVCacheScaleParameter.weight_loader(layer.k_scale, torch.tensor(k_scale))
+    KVCacheScaleParameter.weight_loader(layer.v_scale, torch.tensor(v_scale))
+    method.process_weights_after_loading(layer)
+    return layer
+
+
+def _run_forward_with_scales(
+    kv_cache_dtype: str,
+    q_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    *,
+    fill_value: float | None = None,
+) -> tuple[float, dict, torch.Tensor, torch.nn.Module]:
+    from vllm.v1.attention.backends.flashinfer_ts import (
+        FlashInferTSImpl,
+        FlashInferTSMetadata,
+    )
+
+    h, d = 2, 64
+    impl = FlashInferTSImpl(
+        num_heads=h,
+        head_size=d,
+        scale=d**-0.5,
+        num_kv_heads=h,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    layer = _make_scaled_layer(kv_cache_dtype, q_scale=0.05, k_scale=0.25, v_scale=0.75)
+    wrapper = _RecordingWrapper(fill_value=fill_value)
+    md = FlashInferTSMetadata(
+        seq_lens=torch.ones(1, dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        num_reqs=1,
+        num_actual_tokens=1,
+        query_len=1,
+        wrapper=wrapper,
+    )
+    q = torch.zeros(1, h * d, dtype=q_dtype)
+    out = torch.zeros(1, h * d, dtype=out_dtype)
+    kv_dtype = torch.uint8 if kv_cache_dtype.startswith("fp8") else out_dtype
+    kv = torch.zeros(1, h, 16, 2 * d, dtype=kv_dtype)
+    impl.forward(layer, q, q, q, kv, md, out)
+    assert wrapper.kw is not None
+    return impl.scale, wrapper.kw, out, layer
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "dtype"),
+    [
+        ("auto", torch.bfloat16),
+        ("bfloat16", torch.bfloat16),
+        ("float16", torch.float16),
+    ],
+)
+def test_forward_ignores_q_scale_for_unquantized_query_and_kv(kv_cache_dtype, dtype):
+    """Non-FP8 KV caches keep the query unquantized even when BaseKVCacheMethod
+    loads a checkpoint `q_scale`; forward must not fold it into softmax_scale.
+    """
+    scale, kw, _, layer = _run_forward_with_scales(kv_cache_dtype, dtype, dtype)
+    fnuz = 2.0 if current_platform.is_fp8_fnuz() else 1.0
+    assert layer._q_scale_float == pytest.approx(0.05 * fnuz)
+    assert kw["softmax_scale"] == pytest.approx(scale)
+    assert kw["output_scale"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
+def test_forward_applies_scales_for_fp8_query_and_kv(kv_cache_dtype):
+    """FP8 queries against an FP8 KV cache apply q/k/v scales and stage
+    FP16 output back into BF16."""
+    scale, kw, out, layer = _run_forward_with_scales(
+        kv_cache_dtype,
+        torch.float8_e4m3fn,
+        torch.bfloat16,
+        fill_value=1.5,
+    )
+    assert kw["softmax_scale"] == pytest.approx(
+        scale * layer._q_scale_float * layer._k_scale_float
+    )
+    assert kw["output_scale"] == pytest.approx(layer._v_scale_float)
+    assert kw["out"].dtype is torch.float16
+    assert torch.all(out == 1.5)
+
+
+def test_forward_ignores_q_scale_for_unquantized_query_with_fp8_kv():
+    """An unquantized query with an FP8 KV cache applies K/V scales only."""
+    scale, kw, _, layer = _run_forward_with_scales(
+        "fp8", torch.bfloat16, torch.bfloat16
+    )
+    assert kw["softmax_scale"] == pytest.approx(scale * layer._k_scale_float)
+    assert kw["output_scale"] == pytest.approx(layer._v_scale_float)

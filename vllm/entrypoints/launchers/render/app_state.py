@@ -17,6 +17,7 @@ from vllm.entrypoints.scale_out.render.fingerprint import (
     render_fingerprint_settings,
 )
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
+from vllm.entrypoints.serve.utils.api_utils import process_lora_modules
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.plugins.endpoint_plugins.interface import init_endpoint_plugins_state
 from vllm.renderers import renderer_from_config
@@ -40,6 +41,15 @@ async def init_render_app_state(
     directly from the `VllmConfig`.
     """
     served_model_names = args.served_model_name or [args.model]
+    default_mm_loras = (
+        vllm_config.lora_config.default_mm_loras
+        if vllm_config.lora_config is not None
+        else getattr(args, "default_mm_loras", None)
+    )
+    lora_modules = process_lora_modules(
+        list(args.lora_modules or ()),
+        default_mm_loras,
+    )
     model_registry = OpenAIModelRegistry(
         model_config=vllm_config.model_config,
         base_model_paths=[
@@ -49,6 +59,7 @@ async def init_render_app_state(
         skip_model_name_validation=resolve_skip_model_name_validation(
             args.skip_model_name_validation
         ),
+        lora_modules=lora_modules,
     )
 
     if args.enable_log_requests:

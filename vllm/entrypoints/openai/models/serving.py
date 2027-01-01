@@ -29,10 +29,11 @@ logger = init_logger(__name__)
 
 
 class OpenAIModelRegistry:
-    """Read-only view of the loaded base models with no engine dependency.
+    """Read-only view of the loaded base models and static LoRA adapters with
+    no engine dependency.
 
     Suitable for CPU-only / render-only contexts that have no engine client
-    and no LoRA support.
+    and no runtime LoRA loading.
     """
 
     def __init__(
@@ -40,13 +41,40 @@ class OpenAIModelRegistry:
         model_config: ModelConfig,
         base_model_paths: list[BaseModelPath],
         skip_model_name_validation: bool = False,
+        *,
+        lora_modules: list[LoRAModulePath] | None = None,
     ) -> None:
         self.model_config = model_config
         self.base_model_paths = base_model_paths
         self.skip_model_name_validation = skip_model_name_validation
         self.lora_requests: dict[str, LoRARequest] = {}
+        for lora_int_id, lora in enumerate(lora_modules or (), start=1):
+            if not lora.name or not lora.path:
+                raise ValueError("Both 'lora_name' and 'lora_path' must be provided.")
+            if self.is_base_model(lora.name):
+                raise ValueError(
+                    f"The lora adapter '{lora.name}' conflicts with a served "
+                    "base model."
+                )
+            if lora.name in self.lora_requests:
+                raise ValueError(
+                    f"The lora adapter '{lora.name}' has already been loaded."
+                )
+            lora_request = LoRARequest(
+                lora_name=lora.name,
+                lora_int_id=lora_int_id,
+                lora_path=lora.path,
+                is_3d_lora_weight=lora.is_3d_lora_weight,
+            )
+            if lora.base_model_name is not None and self.is_base_model(
+                lora.base_model_name
+            ):
+                lora_request.base_model_name = lora.base_model_name
+            self.lora_requests[lora.name] = lora_request
 
     def model_name(self, lora_request: LoRARequest | None = None) -> str:
+        if lora_request is not None:
+            return lora_request.lora_name
         return self.base_model_paths[0].name
 
     def is_base_model(self, model_name: str) -> bool:
@@ -54,7 +82,12 @@ class OpenAIModelRegistry:
 
     async def check_model(self, model_name: str | None) -> ErrorResponse | None:
         """Return an ErrorResponse if model_name is not served, else None."""
-        if not model_name or self.is_base_model(model_name):
+        if (
+            not model_name
+            or self.skip_model_name_validation
+            or self.is_base_model(model_name)
+            or model_name in self.lora_requests
+        ):
             return None
         return create_error_response(
             message=f"The model `{model_name}` does not exist.",
@@ -64,22 +97,38 @@ class OpenAIModelRegistry:
         )
 
     async def show_available_models(self) -> ModelList:
-        """Show available models (base models only)."""
+        """Show available models (base models and registered LoRA adapters)."""
         max_model_len = self.model_config.max_model_len
-        return ModelList(
-            data=[
-                ModelCard(
-                    id=base_model.name,
-                    max_model_len=max_model_len,
-                    root=base_model.model_path,
-                    permission=[ModelPermission()],
-                )
-                for base_model in self.base_model_paths
-            ]
+        data = [
+            ModelCard(
+                id=base_model.name,
+                max_model_len=max_model_len,
+                root=base_model.model_path,
+                permission=[ModelPermission()],
+            )
+            for base_model in self.base_model_paths
+        ]
+        data.extend(
+            ModelCard(
+                id=lora.lora_name,
+                root=lora.path,
+                parent=lora.base_model_name
+                if lora.base_model_name
+                else self.base_model_paths[0].name,
+                permission=[ModelPermission()],
+            )
+            for lora in self.lora_requests.values()
         )
+        return ModelList(data=data)
 
-    async def resolve_lora(self, lora_name: str):
-        raise RuntimeError("The OpenAIModelRegistry has no LoRA support.")
+    async def resolve_lora(self, lora_name: str) -> LoRARequest | None:
+        """Return a registered static LoRA request if present, else None.
+
+        Render-only registries have no engine client and cannot load new
+        adapters at runtime; returning `None` lets callers emit a clean 404
+        even when `VLLM_ALLOW_RUNTIME_LORA_UPDATING` is enabled.
+        """
+        return self.lora_requests.get(lora_name)
 
 
 class OpenAIServingModels:
